@@ -8,11 +8,17 @@
     "start": "next start -p 3000"
   },
   "dependencies": {
+    "@langchain/community": "^0.3.56",
+    "@langchain/textsplitters": "^0.1.0",
+    "@pinecone-database/pinecone": "^6.1.2",
     "axios": "^1.4.0",
-    "formidable": "^3.5.1",
+    "dotenv": "^16.4.5",
+    "formidable": "^3.5.4",
+    "langchain": "^0.3.34",
     "mammoth": "^1.4.19",
     "next": "13.5.3",
     "pdf-parse": "^1.1.1",
+    "pdfjs-dist": "^5.4.149",
     "react": "18.2.0",
     "react-dom": "18.2.0"
   }

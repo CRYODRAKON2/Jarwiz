@@ -1,88 +1,101 @@
-import formidable from 'formidable';
-import fs from 'fs';
-import pdfParse from 'pdf-parse';
-import mammoth from 'mammoth';
-import fetch from 'node-fetch';
+import formidable from "formidable";
+import fs from "fs";
+import { PDFLoader } from "@langchain/community/document_loaders/fs/pdf";
+import { DocxLoader } from "@langchain/community/document_loaders/fs/docx";
+import { RecursiveCharacterTextSplitter } from "langchain/text_splitter";
+import { Pinecone } from "@pinecone-database/pinecone";
 
+// Disable Next.js body parser so formidable can handle file upload
 export const config = { api: { bodyParser: false } };
 
-function chunkText(text, chunkSize = 1000, overlap = 200) {
-  const chunks = [];
-  let start = 0;
-  while (start < text.length) {
-    let end = Math.min(start + chunkSize, text.length);
-    // avoid cutting mid-word
-    if (end < text.length) {
-      const lastSpace = text.lastIndexOf(' ', end);
-      if (lastSpace > start) end = lastSpace;
-    }
-    const chunk = text.slice(start, end).trim();
-    if (chunk) chunks.push(chunk);
-    start = end - overlap;
-    if (start < 0) start = 0;
-  }
-  return chunks;
-}
-
 export default async function handler(req, res) {
-  const form = new formidable.IncomingForm();
-  form.parse(req, async (err, fields, files) => {
-    if (err) return res.status(500).json({ error: 'file parse error' });
-    if (!files.file) return res.status(400).json({ error: 'no file uploaded' });
+  const form = formidable({ multiples: false });
 
-    const file = files.file;
-    const data = fs.readFileSync(file.filepath);
-    let text = '';
-
-    try {
-      if (file.originalFilename.toLowerCase().endsWith('.pdf')) {
-        const parsed = await pdfParse(data);
-        text = parsed.text;
-      } else if (file.originalFilename.toLowerCase().endsWith('.docx')) {
-        const r = await mammoth.extractRawText({ buffer: data });
-        text = r.value;
-      } else {
-        text = data.toString('utf8');
+  return new Promise((resolve) => {
+    form.parse(req, async (err, fields, files) => {
+      if (err) {
+        res.status(500).json({ error: "file parse error" });
+        return resolve();
       }
 
-      const chunks = chunkText(text);
-      // call backend embed endpoint (server will call Gemini)
-      const embedRes = await fetch(process.env.EMBEDDING_API_URL || 'http://localhost:4000/embed', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ texts: chunks })
-      });
-      if (!embedRes.ok) {
-        const txt = await embedRes.text();
-        throw new Error('embed failed: ' + txt);
-      }
-      const embedJson = await embedRes.json();
-      const embeddings = embedJson.embeddings;
-
-      // prepare items to upsert to pinecone
-      const items = chunks.map((chunk, i) => ({
-        id: `${Date.now()}-${i}`,
-        values: embeddings[i],
-        metadata: { text: chunk, source: file.originalFilename, chunkIndex: i }
-      }));
-
-      // upsert
-      const upsertRes = await fetch(process.env.PINECONE_UPSERT_URL || 'http://localhost:4000/pinecone/upsert', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ items })
-      });
-      if (!upsertRes.ok) {
-        const txt = await upsertRes.text();
-        throw new Error('pinecone upsert failed: ' + txt);
+      if (!files?.file) {
+        res.status(400).json({ error: "no file uploaded" });
+        return resolve();
       }
 
-      res.json({ ok: true, indexed: items.length });
-    } catch (e) {
-      console.error(e);
-      res.status(500).json({ error: e.message });
-    } finally {
-      try { fs.unlinkSync(file.filepath); } catch(e){}
-    }
+      const file = Array.isArray(files.file) ? files.file[0] : files.file;
+
+      try {
+        // 1. Load file into docs
+        let loader;
+        if (file.originalFilename.toLowerCase().endsWith(".pdf")) {
+          loader = new PDFLoader(file.filepath);
+        } else if (file.originalFilename.toLowerCase().endsWith(".docx")) {
+          loader = new DocxLoader(file.filepath);
+        } else if (file.originalFilename.toLowerCase().endsWith(".txt")) {
+          const rawText = fs.readFileSync(file.filepath, "utf8");
+          loader = {
+            load: async () => [{ pageContent: rawText, metadata: {} }],
+          };
+        } else {
+          res.status(400).json({ error: "Unsupported file type" });
+          return resolve();
+        }
+
+        const docs = await loader.load();
+
+        // 2. Split docs into chunks
+        const splitter = new RecursiveCharacterTextSplitter({
+          chunkSize: 2000,
+          chunkOverlap: 200,
+        });
+        const splitDocs = await splitter.splitDocuments(docs);
+
+        // 3. Init Pinecone client
+        const apiKey = process.env.PINECONE_API_KEY;
+        const indexName = process.env.PINECONE_INDEX;
+        const indexHost = process.env.PINECONE_INDEX_HOST;
+
+        if (!apiKey || !indexName || !indexHost) {
+          throw new Error(
+            "Missing Pinecone env vars (PINECONE_API_KEY, PINECONE_INDEX, PINECONE_INDEX_HOST)"
+          );
+        }
+
+        const pc = new Pinecone({ apiKey });
+
+        // use string for namespaceName
+        const namespaceName = file.originalFilename.replace(/\.[^/.]+$/, "");
+        const namespace = pc.index(indexName, indexHost).namespace(namespaceName);
+
+        // 4. Build records for Pinecone
+        const records = splitDocs.map((doc, i) => ({
+          _id: `${Date.now()}-${i}`,
+          text: doc.pageContent, // must be "text"
+          category: "unknown",
+        }));
+
+        console.log("First record sample:", records[0]);
+
+        // 5. Upsert records
+        await namespace.upsertRecords(records);
+
+        // 6. Respond with plain string namespace
+        res.json({
+          ok: true,
+          indexed: records.length,
+          namespace: namespaceName, // plain string
+        });
+        resolve();
+      } catch (e) {
+        console.error("upload handler error", e);
+        res.status(500).json({ error: e.message });
+        resolve();
+      } finally {
+        try {
+          fs.unlinkSync(file.filepath);
+        } catch {}
+      }
+    });
   });
 }
